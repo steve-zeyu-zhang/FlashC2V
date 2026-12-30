@@ -1,0 +1,15 @@
+{
+  "name": "my_reference",
+  "mode": "reference",
+  "reference": "path/to/original.mp4",
+  "layout": "my_reference/out/layout.mp4",
+  "final": "my_reference/out/final.mp4",
+  "size": [1920, 1080],
+  "frames": 385,
+  "aspect": "16:9",
+  "seed": 42,
+  "segments": [
+    {"start": 0, "end": 192, "keyframes": [48, 96, 144], "prompt": "<describe the shot, and say what ref_1 (layout) and ref_2, ref_3, ... (keyframes, last frame) are for>"},
+    {"start": 192, "end": 384, "keyframes": [240, 288, 336], "prompt": "<describe the shot>"}
+  ]
+}

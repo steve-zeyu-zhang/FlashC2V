@@ -1,0 +1,16 @@
+{
+  "name": "berkeley",
+  "mode": "code",
+  "layout": "scenes/berkeley/out/layout.mp4",
+  "final": "scenes/berkeley/out/final.mp4",
+  "size": [1920, 1080],
+  "frames": 577,
+  "aspect": "16:9",
+  "strength": 8,
+  "seed": 42,
+  "segments": [
+    {"start": 0, "end": 192, "keyframes": [96], "references": ["path/to/photo_1.jpg", "path/to/photo_2.jpg"], "prompt": "<describe the shot>", "prompt_h3": "<describe the shot in the format of MiniMax-H3>"},
+    {"start": 192, "end": 384, "keyframes": [288], "references": ["path/to/photo_1.jpg"], "prompt": "<describe the shot>"},
+    {"start": 384, "end": 576, "keyframes": [480], "references": ["path/to/photo_2.jpg"], "prompt": "<describe the shot>"}
+  ]
+}

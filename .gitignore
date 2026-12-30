@@ -1,0 +1,18 @@
+# weights, assets, environments and results stay out of the repository
+ckpt/
+tools/
+third_party/
+envs/
+cache/
+runs/
+scenes/*/data/
+scenes/*/build/
+scenes/*/out/
+scenes/*/zip/
+scenes/*/plateau/
+scenes/*/.tmp/
+__pycache__/
+*.mp4
+*.wav
+*.safetensors
+.env

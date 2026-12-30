@@ -1,0 +1,14 @@
+{
+  "name": "my_edit",
+  "mode": "edit",
+  "reference": "path/to/original.mp4",
+  "layout": "my_edit/out/layout.mp4",
+  "size": [1920, 1080],
+  "frames": 240,
+  "aspect": "16:9",
+  "seed": 42,
+  "segments": [
+    {"start": 0, "end": 120, "cut": true, "references": ["path/to/new_character_1.jpg", "path/to/new_character_2.jpg"], "still": "<describe the first frame>", "prompt": "<describe the shot, and say what ref_1 (layout), ref_2 (original film) and ref_3, ref_4 (new character) are for>"},
+    {"start": 120, "end": 240, "references": ["path/to/new_character_1.jpg"], "prompt": "<describe the shot>"}
+  ]
+}

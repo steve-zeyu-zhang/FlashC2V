@@ -1,0 +1,384 @@
+diff --git a/inference/infra/checkpoint.py b/inference/infra/checkpoint.py
+index 141ebef..1329a41 100644
+--- a/inference/infra/checkpoint.py
++++ b/inference/infra/checkpoint.py
+@@ -20,6 +20,7 @@ import torch
+ from safetensors import safe_open
+ 
+ from inference.common.magi2_config import ModelConfig
++from inference.infra.expert_offload import ExpertStream, choose_offloaded
+ from inference.model.magi2 import Magi2Transformer, MultiHeadMoE
+ from inference.utils import print_rank_0
+ 
+@@ -63,10 +64,24 @@ def _read(f, model: Magi2Transformer, name: str, target: torch.Tensor) -> torch.
+ 
+ @torch.no_grad()
+ def load_model(config: ModelConfig, ckpt_dir: str, device: torch.device) -> Magi2Transformer:
++    if os.environ.get("MAGI2_NVFP4"):
++        return load_nvfp4(config, os.environ["MAGI2_NVFP4"], device)
++    return load_bf16(config, ckpt_dir, device)
++
++
++@torch.no_grad()
++def load_bf16(config: ModelConfig, ckpt_dir: str, device: torch.device) -> Magi2Transformer:
+     """Build the model on ``device`` and fill it from ``ckpt_dir``; every parameter and buffer must be found."""
+     with torch.device("meta"):
+         model = Magi2Transformer(config)
++    offloaded = choose_offloaded([m for m in model.modules() if isinstance(m, MultiHeadMoE)])
++    shapes = [(m.W_gate_up.shape, m.W_down.shape) for m in offloaded]
++    for m in offloaded:
++        m.W_gate_up = m.W_down = None
+     model.to_empty(device=device)
++    for m, (gate_up, down) in zip(offloaded, shapes):
++        m.W_gate_up = torch.nn.Parameter(torch.empty(gate_up, dtype=torch.bfloat16, pin_memory=True), requires_grad=False)
++        m.W_down = torch.nn.Parameter(torch.empty(down, dtype=torch.bfloat16, pin_memory=True), requires_grad=False)
+     model.reset_buffers()
+ 
+     index = _checkpoint_index(ckpt_dir)
+@@ -87,6 +102,65 @@ def load_model(config: ModelConfig, ckpt_dir: str, device: torch.device) -> Magi
+                         f"{name}: checkpoint {tuple(tensor.shape)} {tensor.dtype}, model {tuple(target.shape)} {target.dtype}"
+                     )
+                 target.copy_(tensor)
++    if offloaded:
++        ExpertStream(offloaded, device)
++        print_rank_0(f"[magi2] experts of {len(offloaded)} MoE layers stream from host memory")
+     unused = len(set(index) - set(targets))
+     print_rank_0(f"[magi2] loaded {len(targets)} tensors from {ckpt_dir} ({unused} unused)")
+     return model.eval()
++
++
++@torch.no_grad()
++def load_nvfp4(config: ModelConfig, ckpt_dir: str, device: torch.device) -> Magi2Transformer:
++    """The model with 4-bit experts on the GPU; see :mod:`inference.infra.nvfp4_experts`."""
++    from inference.infra.nvfp4_experts import PackedExperts, _pairs, block_scales, unpack
++
++    with torch.device("meta"):
++        model = Magi2Transformer(config)
++    moes = [m for m in model.modules() if isinstance(m, MultiHeadMoE)]
++    for m in moes:
++        m.W_gate_up = m.W_down = None
++    model.to_empty(device=device)
++    model.reset_buffers()
++    experts, table = PackedExperts(moes, device), _pairs(device)
++    index, targets, done = _checkpoint_index(ckpt_dir), model.state_dict(), set()
++    by_file = defaultdict(list)
++    for name in index:
++        by_file[index[name]].append(name)
++    for path, names in sorted(by_file.items()):
++        with safe_open(path, framework="pt") as f:
++            for name in names:
++                if name.endswith((".comfy_quant", ".weight_scale", ".weight_scale_2")):
++                    continue
++                stem = name.removesuffix(".weight")
++                quantised = stem + ".comfy_quant" in index
++                owner = _moe_owner(model, stem)
++                if quantised and owner is not None and owner[1] in _EXPERT_WEIGHTS:
++                    moe, local = owner
++                    if moe.head_start + moe.local_heads > moe.num_heads:
++                        raise ValueError("NVFP4 experts need a world size that divides the number of heads")
++                    rows = slice(moe.head_start * moe.num_experts, (moe.head_start + moe.local_heads) * moe.num_experts)
++                    parts = [f.get_slice(stem + s)[rows].to(device) for s in (".weight", ".weight_scale", ".weight_scale_2")]
++                    experts.put(moe, local, *parts)
++                    done.add(stem)
++                    continue
++                target = targets[name]
++                if quantised:
++                    packed, tiled, scale = (f.get_tensor(stem + s).to(device) for s in (".weight", ".weight_scale", ".weight_scale_2"))
++                    if packed.ndim == 2:
++                        packed, tiled = packed[None], tiled[None]
++                    e, n, half = packed.shape
++                    out = torch.empty(e, n, 2 * half, dtype=torch.bfloat16, device=device)
++                    unpack(packed, block_scales(tiled, n, half // 8), scale.float().view(-1), table, out)
++                    tensor = out.view(target.shape)
++                else:
++                    tensor = _read(f, model, name, target)
++                if tensor.shape != target.shape or tensor.dtype != target.dtype:
++                    raise ValueError(f"{name}: checkpoint {tuple(tensor.shape)} {tensor.dtype}, model {tuple(target.shape)} {target.dtype}")
++                target.copy_(tensor)
++                done.add(name)
++    missing = sorted(set(targets) - done)
++    if missing or len(experts.store) != 2 * len(moes):
++        raise KeyError(f"{len(missing)} tensors missing, e.g. {missing[:5]}; {len(experts.store)} expert tensors")
++    print_rank_0(f"[magi2] NVFP4: experts of {len(moes)} MoE layers packed on the GPU, unpacked layer by layer")
++    return model.eval()
+diff --git a/inference/infra/expert_offload.py b/inference/infra/expert_offload.py
+new file mode 100644
+index 0000000..384df1d
+--- /dev/null
++++ b/inference/infra/expert_offload.py
+@@ -0,0 +1,69 @@
++"""Keep part of the MoE expert weights in pinned host memory and stream them to the GPU layer by layer.
++
++Added to run MAGI-2 in bf16 on fewer or smaller GPUs than the release needs. The weights are not changed. Two GPU
++buffers are used in turn: while one layer computes, the weights of the next offloaded layer are copied to the other.
++
++``MAGI2_RESIDENT_MOE_LAYERS`` is the number of MoE layers whose experts stay on the GPU (default: all of them).
++"""
++
++from __future__ import annotations
++
++import os
++
++import torch
++from torch import nn
++
++SLOTS = 2
++
++
++def resident_layers(num_moe: int) -> int:
++    value = os.environ.get("MAGI2_RESIDENT_MOE_LAYERS")
++    return num_moe if value is None else min(max(int(value), 0), num_moe)
++
++
++def choose_offloaded(moes: list[nn.Module]) -> list[nn.Module]:
++    """The resident layers are spread evenly, so that their compute time also hides a copy."""
++    n, keep = len(moes), resident_layers(len(moes))
++    resident = {int((i + 0.5) * n / keep) for i in range(keep)} if keep else set()
++    return [m for i, m in enumerate(moes) if i not in resident]
++
++
++class ExpertStream:
++    """Hands out the expert weights of the offloaded layers, which must be used in order, again and again."""
++
++    def __init__(self, moes: list[nn.Module], device: torch.device) -> None:
++        self.moes, self.device = moes, device
++        self.stream = torch.cuda.Stream(device)
++        first = moes[0]
++        self.slots = [
++            (torch.empty_like(first.W_gate_up, device=device), torch.empty_like(first.W_down, device=device))
++            for _ in range(SLOTS)
++        ]
++        self.ready: list = [None] * SLOTS
++        self.position = 0
++        for i in range(SLOTS):
++            self._load(i)
++        for m in moes:
++            m.expert_stream = self
++
++    @torch.no_grad()
++    def _load(self, position: int, after=None) -> None:
++        moe, slot = self.moes[position % len(self.moes)], position % SLOTS
++        with torch.cuda.stream(self.stream):
++            if after is not None:
++                self.stream.wait_event(after)
++            for target, source in zip(self.slots[slot], (moe.W_gate_up, moe.W_down)):
++                target.copy_(source, non_blocking=True)
++            self.ready[slot] = self.stream.record_event()
++
++    def acquire(self, moe: nn.Module) -> tuple[torch.Tensor, torch.Tensor]:
++        if self.moes[self.position % len(self.moes)] is not moe:
++            raise RuntimeError("offloaded MoE layers were used out of order")
++        slot = self.position % SLOTS
++        torch.cuda.current_stream(self.device).wait_event(self.ready[slot])
++        return self.slots[slot]
++
++    def release(self) -> None:
++        done = torch.cuda.current_stream(self.device).record_event()
++        self._load(self.position + SLOTS, after=done)
++        self.position += 1
+diff --git a/inference/infra/nvfp4_experts.py b/inference/infra/nvfp4_experts.py
+new file mode 100644
+index 0000000..a6daf3e
+--- /dev/null
++++ b/inference/infra/nvfp4_experts.py
+@@ -0,0 +1,61 @@
++"""Run MAGI-2 from the NVFP4 checkpoint mesmertech/MAGI-2-NVFP4 (Comfy layout).
++
++All experts stay on the GPU in 4-bit form. Before a MoE layer computes, its experts are unpacked to bf16 in one shared buffer;
++the matrix products are the bf16 ones of the release. The other quantised matrices are few and are unpacked once at loading.
++Set ``MAGI2_NVFP4=<checkpoint directory>`` to use it.
++"""
++from __future__ import annotations
++
++import torch
++from torch import nn
++
++_LEVELS = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
++_CHUNK = 32
++
++
++def _pairs(device) -> torch.Tensor:
++    """byte -> its two bf16 values (even column in the high nibble), as one int32."""
++    value = torch.tensor(_LEVELS + tuple(-v for v in _LEVELS), dtype=torch.bfloat16)
++    byte = torch.arange(256)
++    return torch.stack([value[byte >> 4], value[byte & 15]], dim=1).contiguous().view(torch.int32)[:, 0].to(device)
++
++
++def block_scales(tiled: torch.Tensor, rows: int, blocks: int) -> torch.Tensor:
++    """Undo the cuBLAS order of the FP8 block scales: [E, rows, blocks]."""
++    e, pr, pc = tiled.shape
++    s = tiled.view(torch.uint8).reshape(e, pr // 128, pc // 4, 32, 4, 4).permute(0, 1, 4, 3, 2, 5).reshape(e, pr, pc)
++    return s[:, :rows, :blocks].contiguous().view(torch.float8_e4m3fn)
++
++
++def unpack(packed: torch.Tensor, scales: torch.Tensor, global_scale: torch.Tensor, table: torch.Tensor, out: torch.Tensor) -> None:
++    e, n, half = packed.shape
++    for i in range(0, e, _CHUNK):
++        p, target = packed[i : i + _CHUNK], out[i : i + _CHUNK]
++        m = p.shape[0]
++        value = table[p.int()].view(torch.bfloat16).view(m, n, half // 8, 16)
++        total = scales[i : i + _CHUNK].float() * global_scale[i : i + _CHUNK].view(-1, 1, 1)
++        target.copy_((value.float() * total.unsqueeze(-1)).view(m, n, 2 * half))
++
++
++class PackedExperts:
++    """The 4-bit experts of every MoE layer and the buffer they are unpacked to."""
++
++    def __init__(self, moes: list[nn.Module], device: torch.device) -> None:
++        self.table, self.store, m = _pairs(device), {}, moes[0]
++        E, f, d = m.local_heads * m.num_experts, m.d_expert, m.d_head
++        self.buffer = (torch.empty(E, 2 * f, d, dtype=torch.bfloat16, device=device), torch.empty(E, d, f, dtype=torch.bfloat16, device=device))
++        for x in moes:
++            x.expert_stream = self
++
++    def put(self, moe: nn.Module, name: str, packed, tiled, global_scale) -> None:
++        n, k = packed.shape[1], packed.shape[2] * 2
++        self.store[id(moe), name] = (packed, block_scales(tiled, n, k // 16), global_scale.float())
++
++    @torch.no_grad()
++    def acquire(self, moe: nn.Module):
++        for name, out in zip(("W_gate_up", "W_down"), self.buffer):
++            unpack(*self.store[id(moe), name], self.table, out)
++        return self.buffer
++
++    def release(self) -> None:
++        pass
+diff --git a/inference/infra/parallel.py b/inference/infra/parallel.py
+index 0b0b58f..439ad9d 100644
+--- a/inference/infra/parallel.py
++++ b/inference/infra/parallel.py
+@@ -12,6 +12,7 @@ experts). Dense weights are replicated.
+ from __future__ import annotations
+ 
+ import os
++from datetime import timedelta
+ from typing import Any
+ 
+ import torch
+@@ -21,7 +22,7 @@ import torch.distributed as dist
+ def init_distributed() -> torch.device:
+     """Join the torchrun world (if any) and pick this rank's GPU."""
+     if "WORLD_SIZE" in os.environ and not dist.is_initialized():
+-        dist.init_process_group(backend="nccl")
++        dist.init_process_group(backend="nccl", timeout=timedelta(minutes=60))
+     local_rank = int(os.environ.get("LOCAL_RANK", "0"))
+     torch.cuda.set_device(local_rank)
+     return torch.device("cuda", local_rank)
+diff --git a/inference/model/magi2.py b/inference/model/magi2.py
+index 93482dc..583f7a1 100644
+--- a/inference/model/magi2.py
++++ b/inference/model/magi2.py
+@@ -213,11 +213,15 @@ class MultiHeadMoE(nn.Module):
+         # Per expert: gate rows, then up rows.
+         self.W_gate_up = nn.Parameter(torch.empty(lE, 2 * f, d, dtype=torch.bfloat16))
+         self.W_down = nn.Parameter(torch.empty(lE, d, f, dtype=torch.bfloat16))
++        # Set by inference.infra.expert_offload when the experts of this layer live in host memory.
++        self.expert_stream = None
++        self._active = None
+ 
+     def _expert_weights(self, i: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+         """(gate [d, f], up [d, f], down [f, d]) of local expert ``i``."""
+         f = self.d_expert
+-        return self.W_gate_up[i, :f].t(), self.W_gate_up[i, f:].t(), self.W_down[i].t()
++        W_gate_up, W_down = self._active or (self.W_gate_up, self.W_down)
++        return W_gate_up[i, :f].t(), W_gate_up[i, f:].t(), W_down[i].t()
+ 
+     def _route(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+         """x [S, lH, d] -> per local head the top-k (probs, expert ids), each [lH, S, top_k]."""
+@@ -260,7 +264,12 @@ class MultiHeadMoE(nn.Module):
+         if self.padded_heads > self.num_heads:
+             heads = torch.cat([heads, heads.new_zeros(s, self.padded_heads - self.num_heads, self.d_head)], dim=1)
+         heads = parallel.seq_to_head(heads)
++        if self.expert_stream is not None:
++            self._active = self.expert_stream.acquire(self)
+         out = self._experts(heads, *self._route(heads))
++        if self.expert_stream is not None:
++            self._active = None
++            self.expert_stream.release()
+         out = parallel.head_to_seq(out)
+         return out[:, : self.num_heads].reshape(s, -1)
+ 
+diff --git a/inference/model/patch_embed.py b/inference/model/patch_embed.py
+new file mode 100644
+index 0000000..b8be2de
+--- /dev/null
++++ b/inference/model/patch_embed.py
+@@ -0,0 +1,17 @@
++"""PyTorch 2.9 runs bf16 Conv3d very slowly. The patch embedding of the Qwen vision towers has kernel = stride and gets one patch per
++row, so it is a matrix product; this replaces the convolution by that product with the same weights."""
++import types
++
++import torch.nn.functional as F
++
++
++def linear_patch_embed(module) -> None:
++    conv = module.proj
++    if tuple(conv.kernel_size) != tuple(conv.stride) or any(conv.padding) or conv.groups != 1:
++        raise ValueError("the patch embedding is not a plain matrix product")
++
++    def forward(self, hidden_states):
++        w, b = self.proj.weight, self.proj.bias
++        return F.linear(hidden_states.to(w.dtype).reshape(-1, w[0].numel()), w.reshape(w.shape[0], -1), b)
++
++    module.forward = types.MethodType(forward, module)
+diff --git a/inference/model/text_encoder.py b/inference/model/text_encoder.py
+index 28861f8..f0bfa7b 100644
+--- a/inference/model/text_encoder.py
++++ b/inference/model/text_encoder.py
+@@ -115,6 +115,9 @@ class JointTextEncoder:
+         if text.num_hidden_layers != 64 or text.hidden_size != FEATURE_DIM:
+             raise ValueError("the text encoder must be Qwen3.5-27B: 64 decoder layers of width 5120")
+         self.model = self.model.eval().requires_grad_(False)
++        from inference.model.patch_embed import linear_patch_embed
++
++        linear_patch_embed(self.model.visual.patch_embed)
+         # Moving to the device keeps these host tensors, so offloading only has to point the module back at them.
+         self._host = {name: t.data for name, t in self._tensors()}
+         if not offload:
+diff --git a/inference/pipeline/pipeline.py b/inference/pipeline/pipeline.py
+index e179a75..7e0a7dd 100644
+--- a/inference/pipeline/pipeline.py
++++ b/inference/pipeline/pipeline.py
+@@ -16,6 +16,7 @@ import os
+ import shutil
+ import subprocess
+ import tempfile
++import time
+ from dataclasses import dataclass, field
+ from typing import Optional
+ 
+@@ -63,6 +64,7 @@ SIZES = {
+         "3:4": (832, 1120),
+         "1:1": (960, 960),
+         "21:9": (1472, 640),
++        "23:9": (1472, 576),
+     },
+ }
+ ASPECT_RATIOS = tuple(SIZES["720p"])
+@@ -191,6 +193,7 @@ def denoise(
+         return x if first_frame is None else torch.cat([first_frame.to(x), x[:, 1:]], dim=1)
+ 
+     for i in range(steps):
++        tic = time.perf_counter()
+         video = hold(video)
+         video_t = video_ts[i].repeat(T)
+         if first_frame is not None:
+@@ -198,7 +201,9 @@ def denoise(
+         v_video, v_audio = seq.forward(model, video, video_t, audio, audio_t=float(audio_ts[i]))
+         video = hold(video - v_video * (video_ts[i] - video_ts[i + 1]).to(video.device))
+         audio = audio - v_audio * (audio_ts[i] - audio_ts[i + 1]).to(audio.device)
+-        print_rank_0(f"[magi2] step {i + 1}/{steps}")
++        torch.cuda.synchronize()
++        peak = torch.cuda.max_memory_allocated() / 1e9
++        print_rank_0(f"[magi2] step {i + 1}/{steps}  {time.perf_counter() - tic:.1f} s  peak {peak:.0f} GB")
+     return video, audio
+ 
+ 
+@@ -328,6 +333,7 @@ class Magi2Pipeline:
+             device=dev,
+         )
+         print_rank_0(f"[magi2] {seq.valid} tokens")
++        torch.cuda.reset_peak_memory_stats()  # the peaks below are those of the denoising alone
+         video, audio = denoise(
+             self.model,
+             seq,

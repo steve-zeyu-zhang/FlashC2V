@@ -1,0 +1,10 @@
+{
+  "name": "my_story",
+  "mode": "story",
+  "aspect": "16:9",
+  "seed": 42,
+  "segments": [
+    {"seconds": 6, "references": ["path/to/character.jpg", "path/to/place.jpg"], "prompt": "<describe the shot, and say who or what ref_1 and ref_2 are>"},
+    {"seconds": 8, "image": "path/to/first_frame.png", "references": ["path/to/character.jpg"], "prompt": "<describe the shot>"}
+  ]
+}
