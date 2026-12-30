@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/banner.svg" alt="Token Poor? GPU Poor? Try FlashC2V" width="100%">
+</p>
+
 <h1 align="center">FlashC2V: An Affordable Code-to-Video Toolkit</h1>
 
 FlashC2V turns code into video. A coding agent writes a Blender scene, Blender renders it, and a video diffusion model can then make the result look photographic.
