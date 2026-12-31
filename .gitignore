@@ -5,6 +5,7 @@ third_party/
 envs/
 cache/
 runs/
+example-asset/
 scenes/*/data/
 scenes/*/build/
 scenes/*/out/

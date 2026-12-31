@@ -42,22 +42,45 @@ bash scenes/wandering_earth/render.sh final    # full render with sound
 
 The videos are written to `scenes/wandering_earth/out/`.
 
-The three city scenes need map data and camera paths. Download the assets from [SteveZeyuZhang/FlashC2V](https://huggingface.co/datasets/SteveZeyuZhang/FlashC2V):
-
-> **Note:** the dataset is a placeholder for now. The files will be uploaded soon.
+The three city scenes need map data and camera paths. Both are in our dataset [SteveZeyuZhang/FlashC2V](https://huggingface.co/datasets/SteveZeyuZhang/FlashC2V). Download one scene and copy its files to where the scripts look for them:
 
 ```bash
-hf download SteveZeyuZhang/FlashC2V --repo-type dataset --local-dir .
-bash scenes/berkeley/render.sh layout
-bash scenes/berkeley/render.sh final
+S=berkeley                   # or seoul, shinjuku
+hf download SteveZeyuZhang/FlashC2V --repo-type dataset --local-dir . \
+  --include "example-asset/$S/*" --exclude "*.gml"
+
+mkdir -p scenes/$S/data scenes/$S/out
+cp example-asset/$S/map/* scenes/$S/data/
+cp example-asset/$S/blender/camera.json scenes/$S/out/
 ```
 
-Replace `berkeley` with `seoul` or `shinjuku` for the other scenes. The assets go to these places:
+`--exclude "*.gml"` skips 6 GB of original CityGML files of Shinjuku, which the scene does not need.
+
+For `seoul`, the scene in this repository is a shorter one with its own camera path, so also run:
+
+```bash
+cp example-asset/seoul/blender/camera_28s.json scenes/seoul/out/camera.json
+```
+
+Then render the scene:
+
+```bash
+bash scenes/$S/render.sh layout
+bash scenes/$S/render.sh final
+```
+
+The dataset has a folder for each of our five example scenes:
 
 ```
-scenes/<name>/data/              buildings, terrain, aerial photos
-scenes/<name>/out/camera.json    camera path
+example-asset/
+├── wandering_earth/   blender/  original/
+├── berkeley/          blender/  map/  photos/
+├── seoul/             blender/  map/  photos/
+├── shinjuku/          blender/  map/  photos/
+└── avengers/          blender/  photos/  original/
 ```
+
+`map/` holds the 3D map data, `photos/` the real photographs with their sources, `blender/` the Blender project files, and `original/` the film clips that we rebuilt. To open a scene in Blender without running any code, download its `.blend` file. We do not own the maps, photographs and film clips; the [dataset card](https://huggingface.co/datasets/SteveZeyuZhang/FlashC2V) lists their sources and terms.
 
 **Complete examples.** The scripts below built our three city scenes in `scenes/<name>/data/`. Use them to make the map data yourself instead of downloading it; the camera paths still come from the dataset. They go further than [`search.py`](#6-real-3d-models-and-textures), for example with roofs from lidar in Berkeley and facade textures in Shinjuku:
 
